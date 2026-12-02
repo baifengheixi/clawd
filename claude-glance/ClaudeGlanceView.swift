@@ -20,6 +20,7 @@ struct Live: Decodable {
     let status: String; let action: String?
     let since: String; let last: String
     let turnCost: Double; let sessionCost: Double; let agents: Int?
+    let workspace: String?   // worktree the session runs in; nil in the main checkout or from older collectors
 }
 struct Activity: Decodable { let at: String; let project: String }
 
@@ -141,9 +142,9 @@ final class ClaudeGlanceView: ScreenSaverView {
         line(from: CGPoint(x: x0, y: y), length: w * stage(t, 0.4, 1.4), alpha: 0.5 * out)
         clawd(t: t, ground: y, left: x0 + w * 0.62, right: x0 + w, s: s, alpha: out)
 
-        // Three columns: today / this week / this month
+        // Three columns: today / last 7 days / last 30 days (rolling, so they never reset to zero)
         y -= 118 * s
-        let cols: [(String, Period)] = [("today", st.today), ("this week", st.week), ("this month", st.month)]
+        let cols: [(String, Period)] = [("today", st.today), ("last 7 days", st.week), ("last 30 days", st.month)]
         let colW = w / 3
         for (i, (label, p)) in cols.enumerated() {
             let a = stage(t, 0.7 + CGFloat(i) * 0.18)
@@ -253,7 +254,7 @@ final class ClaudeGlanceView: ScreenSaverView {
             x += text(r.name, at: CGPoint(x: x, y: y + 30 * s), size: 20 * s, weight: .semibold, color: white, alpha: ra)
             x += text("  ·  " + plural(r.sessions.count, "session"), at: CGPoint(x: x, y: y + 31 * s), size: 18 * s,
                       weight: .medium, color: white, alpha: 0.85 * ra)
-            text("  ·  " + r.sessions.map(\.title).joined(separator: "  /  "), at: CGPoint(x: x, y: y + 31 * s), size: 18 * s,
+            text("  ·  " + r.sessions.map { l in l.workspace.map { "\($0): \(l.title)" } ?? l.title }.joined(separator: "  /  "), at: CGPoint(x: x, y: y + 31 * s), size: 18 * s,
                  color: dim, alpha: ra, maxWidth: x0 + w - costW - 24 * s - x)
 
             // line 2: ● 2 working · 1 needs you · elapsed · subagents · latest action ..... sessions $

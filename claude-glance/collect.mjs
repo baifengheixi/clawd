@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { windowStarts, windowsFor, projectName, workspaceName } from './lib.mjs';
 
 const HOME = os.homedir();
 const ROOT = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects');
@@ -205,7 +206,8 @@ function liveSessions(now, perSession) {
     if (!status) continue;
     const c = perSession.get(s.key) || { total: 0, turn: 0, burn: 0 };
     out.push({
-      project: s.cwd ? path.basename(s.cwd) : s.project,
+      project: s.cwd ? projectName(s.cwd) : s.project,   // the repository, so its worktrees group together
+      workspace: workspaceName(s.cwd),                    // e.g. the worktree name, or null in the main checkout
       title: short(s.title || s.prompt || 'Untitled session', 80),
       model: s.model ? s.model.replace(/^claude-/, '').replace(/-\d{8}$/, '') : '',
       status, action: status === 'needs-you' ? 'Waiting for your answer' : s.action || '',
@@ -221,8 +223,7 @@ function liveSessions(now, perSession) {
 function build() {
   const nowD = new Date(), now = +nowD;
   const today = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate());
-  const weekStart = new Date(today); weekStart.setDate(today.getDate() - ((today.getDay() + 6) % 7)); // Monday
-  const monthStart = new Date(nowD.getFullYear(), nowD.getMonth(), 1);
+  const starts = windowStarts(now);   // today = calendar day; week / month = rolling last 7 / 30 days
   const blank = () => ({ cost: 0, tokens: 0, output: 0, sessions: new Set(), stamps: [] });
   const P = { today: blank(), week: blank(), month: blank() };
   const daily = new Map(), models = new Map(), projects = new Map(), hours = new Array(24).fill(0);
@@ -234,15 +235,16 @@ function build() {
     const tok = (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
     const k = dayKey(new Date(t));
     daily.set(k, (daily.get(k) || 0) + c);
-    for (const [name, start] of [['today', today], ['week', weekStart], ['month', monthStart]]) {
-      if (t < +start) continue;
+    for (const name of windowsFor(t, starts)) {
       const p = P[name];
       p.cost += c; p.tokens += tok; p.output += u.output_tokens || 0; p.sessions.add(session); p.stamps.push(t);
     }
-    if (t >= +monthStart) {
+    if (t >= starts.month) {
       const fam = model.replace(/^claude-/, '').replace(/-\d{8}$/, '');
       models.set(fam, (models.get(fam) || 0) + c);
-      projects.set(project, (projects.get(project) || 0) + c);
+      const cwd = sessions.get(session)?.cwd;
+      const repo = cwd ? projectName(cwd) : project;   // worktrees of one repo count as one project
+      projects.set(repo, (projects.get(repo) || 0) + c);
       hours[new Date(t).getHours()] += c;
     }
     const ps = perSession.get(session) || { total: 0, turn: 0, burn: 0 };
@@ -274,7 +276,7 @@ function build() {
     peakHour: hours[peak] ? peak : null,
     live: liveSessions(now, perSession),
     burn10m: +burn.toFixed(2),
-    lastActivity: lastAny ? { at: new Date(lastAny.last).toISOString(), project: lastAny.cwd ? path.basename(lastAny.cwd) : lastAny.project } : null,
+    lastActivity: lastAny ? { at: new Date(lastAny.last).toISOString(), project: lastAny.cwd ? projectName(lastAny.cwd) : lastAny.project } : null,
   };
 }
 
