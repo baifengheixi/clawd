@@ -13,7 +13,7 @@ Clawd images, plus a macOS screen saver and a Claude Code plugin I built around 
 
 ![Claude Glance preview](claude-glance/preview.gif)
 
-Shows your Claude Code activity as a screen saver: estimated cost, tokens, sessions and active time for today, this week and this month, a 30-day chart, your streak, top model, top project and peak hour.
+Shows your Claude Code activity as a screen saver: estimated cost, tokens, sessions and active time for today, the last 7 days and the last 30 days (rolling windows, so they don't reset on Monday or the 1st), a 30-day chart, your streak, top model, top project and peak hour.
 
 How it works:
 

@@ -12,12 +12,23 @@ struct Stats: Decodable {
     let streak: Int
     let topModel: Top, topProject: Top
     let peakHour: Int?
+    let live: [Live]?
+    let lastActivity: Activity?
 }
+struct Live: Decodable {
+    let project: String; let title: String; let model: String?
+    let status: String; let action: String?
+    let since: String; let last: String
+    let turnCost: Double; let sessionCost: Double; let agents: Int?
+    let workspace: String?   // worktree the session runs in; nil in the main checkout or from older collectors
+}
+struct Activity: Decodable { let at: String; let project: String }
 
 private func loadStats() -> Stats? {
     // The screensaver host is sandboxed; NSHomeDirectory() points into its container, so use the real home.
     guard let pw = getpwuid(getuid()), let home = String(validatingUTF8: pw.pointee.pw_dir) else { return nil }
-    let url = URL(fileURLWithPath: home).appendingPathComponent(".claude-glance/stats.json")
+    let url = ProcessInfo.processInfo.environment["GLANCE_STATS"].map { URL(fileURLWithPath: $0) }
+        ?? URL(fileURLWithPath: home).appendingPathComponent(".claude-glance/stats.json")
     guard let data = try? Data(contentsOf: url) else { return nil }
     return try? JSONDecoder().decode(Stats.self, from: data)
 }
@@ -34,11 +45,15 @@ private func compact(_ v: Double) -> String {
     }
 }
 private func duration(_ m: Int) -> String { m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m" }
+private let isoF: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f }()
+private func since(_ iso: String) -> TimeInterval? { isoF.date(from: iso).map { Date().timeIntervalSince($0) } }
+private func elapsed(_ sec: TimeInterval) -> String {
+    let m = Int(sec / 60)
+    return m < 1 ? "\(Int(sec))s" : m < 60 ? "\(m)m" : m < 1440 ? "\(m / 60)h \(m % 60)m" : "\(m / 1440)d \(m % 1440 / 60)h"
+}
 private func ago(_ iso: String) -> String {
-    let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    guard let d = f.date(from: iso) else { return "" }
-    let m = Int(Date().timeIntervalSince(d) / 60)
-    return m < 1 ? "just now" : m < 60 ? "\(m)m ago" : "\(m / 60)h ago"
+    guard let sec = since(iso) else { return "" }
+    return sec < 60 ? "just now" : "\(elapsed(sec)) ago"
 }
 
 // MARK: - Animation helpers
@@ -53,16 +68,18 @@ private let pink = NSColor(srgbRed: 0.93, green: 0.55, blue: 0.95, alpha: 1)
 private let white = NSColor(white: 0.96, alpha: 1)
 private let dim = NSColor(white: 0.55, alpha: 1)
 private let faint = NSColor(white: 0.32, alpha: 1)
+private let green = NSColor(srgbRed: 0.42, green: 0.86, blue: 0.55, alpha: 1)
+private let amber = NSColor(srgbRed: 0.98, green: 0.76, blue: 0.36, alpha: 1)
 
 // MARK: - View
 
 @objc(ClaudeGlanceView)
 final class ClaudeGlanceView: ScreenSaverView {
     private var stats: Stats?
-    private var cycleStart = Date()
-    private let cycle: CGFloat = 60        // seconds per cycle: intro, hold, fade, move
-    private var anchor = CGPoint(x: 0.5, y: 0.5)
-    private var groundFrac: CGFloat = 0.13      // playground floor, as a fraction of screen height
+    private var start = Date()
+    private var lastLoad = Date()
+    private var crewK: CGFloat = 1
+    private var shown: [String: Double] = [:]     // eased money values, so live costs roll up smoothly
 
     override init?(frame: NSRect, isPreview: Bool) {
         super.init(frame: frame, isPreview: isPreview)
@@ -77,58 +94,65 @@ final class ClaudeGlanceView: ScreenSaverView {
     override var configureSheet: NSWindow? { nil }
 
     private func restart() {
-        cycleStart = Date()
+        start = Date(); lastLoad = start
         stats = loadStats() ?? stats
-        // New spot each cycle so nothing sits on the same pixels (burn-in).
-        anchor = CGPoint(x: .random(in: 0.42...0.58), y: .random(in: 0.52...0.64))
-        groundFrac = .random(in: 0.11...0.16)
+        crewK = (stats?.live ?? []).isEmpty ? 1 : 0.55
     }
 
     override func draw(_ rect: NSRect) {
         NSColor.black.setFill(); bounds.fill()
-        var t = CGFloat(Date().timeIntervalSince(cycleStart))
-        if t > cycle { restart(); t = 0 }
-        let out = 1 - clamp((t - (cycle - 1.5)) / 1.5)   // fade out at end of cycle
+        let t = CGFloat(Date().timeIntervalSince(start))
+        if Date().timeIntervalSince(lastLoad) > 3 {        // refresh numbers in place, no restart
+            lastLoad = Date(); stats = loadStats() ?? stats
+        }
+        let out: CGFloat = 1                               // intro plays once, then the scene stays up
         let s = bounds.width / 1512                        // scale: 1512pt = 14" MacBook Pro
-        let w = 860 * s, h = 210 * s
-        let drift = sin(t / cycle * .pi * 2) * 6 * s       // slow breathing drift
-        let origin = CGPoint(x: bounds.width * anchor.x - w / 2, y: bounds.height * anchor.y - h / 2 + drift)
+        let w = 860 * s
+        // Very slow wander so nothing sits on the same pixels (burn-in), without ever fading out.
+        let x0 = bounds.width * (0.5 + 0.05 * sin(t * .pi * 2 / 610)) - w / 2
+        let wy = (10 * sin(t * .pi * 2 / 830 + 1) + 4 * sin(t / 60 * .pi * 2)) * s
+        let ground = bounds.height * 0.06 + (8 + 8 * sin(t * .pi * 2 / 730)) * s
+
+        // Smaller Clawds while agents are running, so the live list gets the room.
+        let busy = !(stats?.live ?? []).isEmpty
+        crewK += ((busy ? 0.55 : 1) - crewK) * 0.05
+        let playTop = ground + 215 * s * crewK            // highest a jumping Clawd reaches
 
         guard let st = stats else {
-            text("Run collect.mjs to create ~/.claude-glance/stats.json", at: CGPoint(x: origin.x, y: origin.y + h / 2),
+            text("Run collect.mjs to create ~/.claude-glance/stats.json", at: CGPoint(x: x0, y: bounds.height / 2),
                  size: 18 * s, color: dim, alpha: out)
             return
         }
 
         NSGraphicsContext.current?.saveGraphicsState()
         defer { NSGraphicsContext.current?.restoreGraphicsState() }
-        var y = origin.y + h  // draw top-down
+        var y = bounds.height - 70 * s + wy  // draw top-down
 
         // Header: pulsing gradient dot · "Claude" · date and time
         let a0 = stage(t, 0.1) * out
         y -= 30 * s
         let pulse = 0.75 + 0.25 * sin(t * 2.2)
-        dot(center: CGPoint(x: origin.x + 7 * s, y: y + 11 * s), r: 6 * s * pulse, alpha: a0)
-        let nameW = gradientText("Claude", at: CGPoint(x: origin.x + 24 * s, y: y), size: 26 * s, weight: .semibold, alpha: a0)
+        dot(center: CGPoint(x: x0 + 7 * s, y: y + 11 * s), r: 6 * s * pulse, alpha: a0)
+        let nameW = gradientText("Claude", at: CGPoint(x: x0 + 24 * s, y: y), size: 26 * s, weight: .semibold, alpha: a0)
         let df = DateFormatter(); df.dateFormat = "EEEE d MMM  ·  HH:mm"
-        text(df.string(from: Date()), at: CGPoint(x: origin.x + 36 * s + nameW, y: y + 3 * s), size: 20 * s, color: dim, alpha: a0)
+        text(df.string(from: Date()), at: CGPoint(x: x0 + 36 * s + nameW, y: y + 3 * s), size: 20 * s, color: dim, alpha: a0)
 
         // Divider drawing in from the left; Clawd walks along it
         y -= 34 * s
-        line(from: CGPoint(x: origin.x, y: y), length: w * stage(t, 0.4, 1.4), alpha: 0.5 * out)
-        clawd(t: t, ground: y, left: origin.x + w * 0.62, right: origin.x + w, s: s, alpha: out)
+        line(from: CGPoint(x: x0, y: y), length: w * stage(t, 0.4, 1.4), alpha: 0.5 * out)
+        clawd(t: t, ground: y, left: x0 + w * 0.62, right: x0 + w, s: s, alpha: out)
 
-        // Three columns: today / this week / this month
+        // Three columns: today / last 7 days / last 30 days (rolling, so they never reset to zero)
         y -= 118 * s
-        let cols: [(String, Period)] = [("today", st.today), ("this week", st.week), ("this month", st.month)]
+        let cols: [(String, Period)] = [("today", st.today), ("last 7 days", st.week), ("last 30 days", st.month)]
         let colW = w / 3
         for (i, (label, p)) in cols.enumerated() {
             let a = stage(t, 0.7 + CGFloat(i) * 0.18)
-            let x = origin.x + CGFloat(i) * colW
+            let x = x0 + CGFloat(i) * colW
             let lift = (1 - a) * 14 * s
             let count = stage(t, 0.7 + CGFloat(i) * 0.18, 1.8)   // numbers count up
             text(label, at: CGPoint(x: x, y: y + 82 * s - lift), size: 19 * s, color: dim, alpha: a * out)
-            text(money(p.cost * Double(count)), at: CGPoint(x: x, y: y + 30 * s - lift), size: 46 * s, weight: .semibold,
+            text(money(eased(label, p.cost) * Double(count)), at: CGPoint(x: x, y: y + 30 * s - lift), size: 46 * s, weight: .semibold,
                  color: white, alpha: a * out, mono: true)
             text("\(compact(Double(p.tokens) * Double(count))) tokens", at: CGPoint(x: x, y: y + 2 * s - lift),
                  size: 18 * s, color: dim, alpha: a * out, mono: true)
@@ -140,8 +164,129 @@ final class ClaudeGlanceView: ScreenSaverView {
             }
         }
 
+        // Motto
+        y -= 72 * s
+        let am = stage(t, 2.2, 1.6)
+        text("What did we do tonight to get 1% closer?", at: CGPoint(x: x0, y: y + (1 - am) * 10 * s),
+             size: 24 * s, weight: .light, color: white, alpha: 0.8 * am, italic: true)
+
+        // Live agents
+        y -= 58 * s
+        liveAgents(st, top: y, bottom: playTop, x0: x0, w: w, s: s, t: t)
+
         // Playground: a few more Clawds run around and leapfrog each other
-        playground(t: t, ground: bounds.height * groundFrac, left: bounds.width * 0.07, right: bounds.width * 0.93, s: s, alpha: out)
+        playground(t: t, ground: ground, left: bounds.width * 0.07, right: bounds.width * 0.93, s: s, alpha: out)
+    }
+
+    private func eased(_ key: String, _ target: Double) -> Double {
+        let v = shown[key].map { $0 + (target - $0) * 0.08 } ?? target
+        shown[key] = abs(v - target) < 0.005 ? target : v
+        return shown[key]!
+    }
+
+    // MARK: Live agents
+
+    /// Running sessions grouped by project: one row per project.
+    private struct ProjectRow {
+        var name: String; var sessions: [Live] = []
+        var turn: Double { sessions.reduce(0) { $0 + $1.turnCost } }
+        var total: Double { sessions.reduce(0) { $0 + $1.sessionCost } }
+        var agents: Int { sessions.reduce(0) { $0 + ($1.agents ?? 0) } }
+        func count(_ status: String) -> Int { sessions.filter { $0.status == status }.count }
+        var status: String { count("needs-you") > 0 ? "needs-you" : count("working") > 0 ? "working" : "waiting" }
+    }
+
+    private func liveAgents(_ st: Stats, top: CGFloat, bottom: CGFloat, x0: CGFloat, w: CGFloat, s: CGFloat, t: CGFloat) {
+        let a = stage(t, 2.6, 1.2)
+        guard a > 0.001 else { return }
+        let live = st.live ?? []
+        var y = top
+        let pulse = 0.55 + 0.45 * sin(t * 3)
+
+        if live.isEmpty {
+            NSColor(white: 0.4, alpha: a).setFill()
+            NSBezierPath(ovalIn: NSRect(x: x0 + 1 * s, y: y + 6 * s, width: 8 * s, height: 8 * s)).fill()
+            var msg = "No agents running"
+            if let la = st.lastActivity { msg += "  ·  last active \(ago(la.at)) in \(la.project)" }
+            text(msg, at: CGPoint(x: x0 + 18 * s, y: y), size: 17 * s, color: dim, alpha: a)
+            return
+        }
+
+        // Group by project, keeping the collector's order (needs-you first, then most recent).
+        var rows: [ProjectRow] = []
+        for l in live {
+            if let i = rows.firstIndex(where: { $0.name == l.project }) { rows[i].sessions.append(l) }
+            else { rows.append(ProjectRow(name: l.project, sessions: [l])) }
+        }
+        let rank = ["needs-you": 0, "working": 1, "waiting": 2]
+        rows = rows.enumerated().sorted { (rank[$0.element.status]!, $0.offset) < (rank[$1.element.status]!, $1.offset) }.map(\.element)
+
+        // Section label
+        let blocked = live.filter { $0.status == "needs-you" }.count
+        let headColor = blocked > 0 ? pink : green
+        headColor.withAlphaComponent(a * (0.35 + 0.65 * pulse)).setFill()
+        NSBezierPath(ovalIn: NSRect(x: x0 + 1 * s, y: y + 6 * s, width: 8 * s, height: 8 * s)).fill()
+        func plural(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
+        var head = "\(plural(rows.count, "project"))  ·  \(plural(live.count, "session")) running"
+        if blocked > 0 { head += "  ·  \(blocked) waiting for you" }
+        text(head.uppercased(), at: CGPoint(x: x0 + 18 * s, y: y), size: 15 * s, weight: .semibold, color: headColor, alpha: a, kern: 1.5 * s)
+        let costLabel = "\(money(eased("live", live.reduce(0) { $0 + $1.turnCost }))) this turn"
+        let cw = measure(costLabel, size: 15 * s, mono: true)
+        text(costLabel, at: CGPoint(x: x0 + w - cw, y: y), size: 15 * s, color: dim, alpha: a, mono: true)
+        y -= 14 * s
+
+        // Rows
+        let rowH = 64 * s
+        let fit = max(1, Int((y - bottom) / rowH))
+        let shownRows = rows.count > fit ? fit - 1 : rows.count
+        for (i, r) in rows.prefix(max(0, shownRows)).enumerated() {
+            let ra = stage(t, 2.8 + CGFloat(i) * 0.15) * a
+            y -= rowH
+            let color = r.status == "needs-you" ? pink : r.status == "waiting" ? amber : green
+            NSColor(white: 1, alpha: 0.06 * ra).setFill()
+            NSRect(x: x0, y: y + rowH - 6 * s, width: w, height: max(1, s)).fill()
+
+            // line 1: project · N sessions · titles ............ $turn
+            let costStr = money(eased("turn:\(r.name)", r.turn))
+            let costW = measure(costStr, size: 26 * s, weight: .semibold, mono: true)
+            text(costStr, at: CGPoint(x: x0 + w - costW, y: y + 26 * s), size: 26 * s, weight: .semibold, color: white, alpha: ra, mono: true)
+            var x = x0
+            x += text(r.name, at: CGPoint(x: x, y: y + 30 * s), size: 20 * s, weight: .semibold, color: white, alpha: ra)
+            x += text("  ·  " + plural(r.sessions.count, "session"), at: CGPoint(x: x, y: y + 31 * s), size: 18 * s,
+                      weight: .medium, color: white, alpha: 0.85 * ra)
+            text("  ·  " + r.sessions.map { l in l.workspace.map { "\($0): \(l.title)" } ?? l.title }.joined(separator: "  /  "), at: CGPoint(x: x, y: y + 31 * s), size: 18 * s,
+                 color: dim, alpha: ra, maxWidth: x0 + w - costW - 24 * s - x)
+
+            // line 2: ● 2 working · 1 needs you · elapsed · subagents · latest action ..... sessions $
+            let ss = "sessions \(money(r.total))"
+            let ssW = measure(ss, size: 14 * s, mono: true)
+            text(ss, at: CGPoint(x: x0 + w - ssW, y: y + 6 * s), size: 14 * s, color: faint, alpha: ra, mono: true)
+            let dotA = r.status == "working" ? 0.35 + 0.65 * pulse : 1
+            color.withAlphaComponent(ra * dotA).setFill()
+            NSBezierPath(ovalIn: NSRect(x: x0 + 1 * s, y: y + 10 * s, width: 7 * s, height: 7 * s)).fill()
+            x = x0 + 14 * s
+            var first = true
+            for (st, label, c) in [("needs-you", "needs you", pink), ("working", "working", green), ("waiting", "waiting", amber)] {
+                let n = r.count(st)
+                guard n > 0 else { continue }
+                if !first { x += text("  ·  ", at: CGPoint(x: x, y: y + 5 * s), size: 15 * s, color: dim, alpha: ra) }
+                x += text(r.sessions.count > 1 ? "\(n) \(label)" : label, at: CGPoint(x: x, y: y + 5 * s),
+                          size: 15 * s, weight: .medium, color: c, alpha: ra)
+                first = false
+            }
+            var parts: [String] = []
+            if let sec = r.sessions.compactMap({ since($0.since) }).max() { parts.append(elapsed(sec)) }
+            if r.agents > 0 { parts.append(plural(r.agents, "subagent")) }
+            if let act = r.sessions.first?.action, !act.isEmpty { parts.append(act) }
+            text("  ·  " + parts.joined(separator: "  ·  "), at: CGPoint(x: x, y: y + 5 * s), size: 15 * s, color: dim, alpha: ra,
+                 maxWidth: x0 + w - ssW - 20 * s - x)
+        }
+        if rows.count > shownRows {
+            y -= 30 * s
+            let rest = rows.dropFirst(shownRows)
+            text("+ \(plural(rest.count, "more project"))  ·  " + rest.map { "\($0.name) (\($0.sessions.count))" }.joined(separator: ", "),
+                 at: CGPoint(x: x0 + 14 * s, y: y), size: 15 * s, color: dim, alpha: a, maxWidth: w - 14 * s)
+        }
     }
 
     // MARK: Clawd
@@ -189,9 +334,8 @@ final class ClaudeGlanceView: ScreenSaverView {
         let fall = clamp((t - start) / 0.6)
         var lift = (1 - fall) * (1 - fall) * 60 * s
         var hopping = false
-        for h: CGFloat in [2.6, 15, 27, 39, 51] where t >= h && t < h + 0.45 {
-            lift += sin((t - h) / 0.45 * .pi) * 22 * s; hopping = true
-        }
+        let ht = fmod(t - 2.6, 12)                          // hop every 12 s, forever
+        if t >= 2.6 && ht < 0.45 { lift += sin(ht / 0.45 * .pi) * 22 * s; hopping = true }
         let k = Look(color: terracotta, scale: 1, look: walking ? (vel > 0 ? 1 : -1) : 0,
                      blink: fmod(t + 0.7, 4.3) < 0.14, stride: walking ? Int(t * 6) % 2 : -1, armsUp: hopping)
         sprite(x: x, baseY: ground + max(1, s) + lift, ground: ground, s: s, k, alpha: alpha)
@@ -215,13 +359,14 @@ final class ClaudeGlanceView: ScreenSaverView {
 
         struct Pose { var x, vel, scale, lift: CGFloat; var i: Int }
         var poses: [Pose] = crew.enumerated().map { i, c in
-            let (_, scale, a, b, p) = c
+            let (_, baseScale, a, b, p) = c
+            let scale = baseScale * crewK
             let width = 90 * s * scale, span = right - left - width
             let f = 0.6 * sin(a * t + p) + 0.4 * sin(b * t + p * 1.7)
             let df = 0.6 * a * cos(a * t + p) + 0.4 * b * cos(b * t + p * 1.7)
             return Pose(x: left + span * (0.5 + 0.5 * f), vel: df, scale: scale, lift: 0, i: i)
         }
-        let jump = 110 * s
+        let jump = 110 * s * crewK
         for i in poses.indices {
             for j in poses.indices where j != i && (poses[i].scale, i) < (poses[j].scale, j) {   // smaller one jumps
                 let wMax = 90 * s * max(poses[i].scale, poses[j].scale)
@@ -230,7 +375,7 @@ final class ClaudeGlanceView: ScreenSaverView {
                 poses[i].lift = max(poses[i].lift, jump * near * near * (3 - 2 * near))   // smoothstep arc
             }
             let hopEvery = 5 + CGFloat(i) * 1.7, ht = fmod(t + CGFloat(i), hopEvery)
-            if ht < 0.4 { poses[i].lift = max(poses[i].lift, sin(ht / 0.4 * .pi) * 30 * s) }
+            if ht < 0.4 { poses[i].lift = max(poses[i].lift, sin(ht / 0.4 * .pi) * 30 * s * crewK) }
         }
         for p in poses.sorted(by: { $0.lift < $1.lift }) {        // jumpers drawn on top
             let a = stage(t, 1.5 + CGFloat(p.i) * 0.25, 0.8) * alpha
@@ -247,12 +392,27 @@ final class ClaudeGlanceView: ScreenSaverView {
 
     @discardableResult
     private func text(_ str: String, at p: CGPoint, size: CGFloat, weight: NSFont.Weight = .regular,
-                      color: NSColor, alpha: CGFloat, mono: Bool = false) -> CGFloat {
+                      color: NSColor, alpha: CGFloat, mono: Bool = false, italic: Bool = false,
+                      kern: CGFloat? = nil, maxWidth: CGFloat? = nil) -> CGFloat {
         guard alpha > 0.001 else { return 0 }
-        let font = mono ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
-        let s = NSAttributedString(string: str, attributes: [.font: font, .foregroundColor: color.withAlphaComponent(alpha), .kern: weight == .semibold ? -0.5 : 0])
+        var font = mono ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
+        if italic { font = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: size) ?? font }
+        let para = NSMutableParagraphStyle(); para.lineBreakMode = .byTruncatingTail
+        let s = NSAttributedString(string: str, attributes: [.font: font, .foregroundColor: color.withAlphaComponent(alpha),
+                                                            .kern: kern ?? (weight == .semibold ? -0.5 : 0), .paragraphStyle: para])
+        let sz = s.size()
+        if let mw = maxWidth, sz.width > mw {
+            guard mw > 10 else { return 0 }
+            s.draw(with: NSRect(x: p.x, y: p.y, width: mw, height: sz.height), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+            return mw
+        }
         s.draw(at: p)
-        return s.size().width
+        return sz.width
+    }
+
+    private func measure(_ str: String, size: CGFloat, weight: NSFont.Weight = .regular, mono: Bool = false) -> CGFloat {
+        let font = mono ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
+        return NSAttributedString(string: str, attributes: [.font: font, .kern: weight == .semibold ? -0.5 : 0]).size().width
     }
 
     private func gradientText(_ str: String, at p: CGPoint, size: CGFloat, weight: NSFont.Weight, alpha: CGFloat) -> CGFloat {

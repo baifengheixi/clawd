@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds ClaudeGlance.saver, installs it, and sets up a launchd job that refreshes stats every 5 minutes.
+# Builds ClaudeGlance.saver, installs it, and sets up a launchd job that keeps stats (and live agents) fresh.
 set -euo pipefail
 cd "${0:A:h}"
 DIR="$PWD"
@@ -41,8 +41,9 @@ cat > "$PL" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>local.claude-glance</string>
-  <key>ProgramArguments</key><array><string>$NODE</string><string>$DIR/collect.mjs</string></array>
-  <key>StartInterval</key><integer>300</integer>
+  <key>ProgramArguments</key><array><string>$NODE</string><string>$DIR/collect.mjs</string><string>--watch</string></array>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
   <key>RunAtLoad</key><true/>
   <key>StandardErrorPath</key><string>$HOME/.claude-glance/collect.log</string>
 </dict></plist>
